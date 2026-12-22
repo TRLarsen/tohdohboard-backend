@@ -2,7 +2,7 @@
 
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -15,13 +15,15 @@ use tower_http::cors::{Any, CorsLayer};
 use crate::AppState;
 use crate::archive;
 use crate::store::Board;
+use crate::version;
 
 /// Builds the application: all routes, CORS and request logging.
 pub fn router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods([Method::GET, Method::PUT, Method::POST])
-        .allow_headers(Any);
+        .allow_headers(Any)
+        .expose_headers([header::ETAG]);
     Router::new()
         .route("/api/data", get(get_data).put(put_data))
         .route("/api/archive", get(get_archive).post(post_archive))
@@ -80,7 +82,9 @@ impl FromRequestParts<AppState> for Board {
 ///
 /// A missing `data.json` yields the default board; an unreadable or corrupt
 /// one yields `500` rather than a default board a client might save over it.
-async fn get_data(State(state): State<AppState>, board: Board) -> Result<Json<Value>, AppError> {
+///
+/// The `ETag` header is the version to send back as `If-Match` when saving.
+async fn get_data(State(state): State<AppState>, board: Board) -> Result<Response, AppError> {
     let cfg = state.config.archive.clone();
     let doc = board
         .with_files(move |files| {
@@ -102,7 +106,7 @@ async fn get_data(State(state): State<AppState>, board: Board) -> Result<Json<Va
             Ok(doc)
         })
         .await?;
-    Ok(Json(doc))
+    Ok(([(header::ETAG, version::etag(&doc))], Json(doc)).into_response())
 }
 
 /// `PUT /api/data`: replaces the board document.
@@ -110,18 +114,43 @@ async fn get_data(State(state): State<AppState>, board: Board) -> Result<Json<Va
 /// Tasks whose id is archived are dropped first, so a stale client cannot
 /// resurrect them. The body must be a JSON object (else `422`); its contents,
 /// including unknown fields, are stored otherwise unchanged.
+///
+/// With an `If-Match` header the board is only replaced if it is still at that
+/// version; otherwise nothing is written and the answer is `412`. Without the
+/// header the board is replaced unconditionally.
+///
+/// The response carries the new `ETag` only if the document was stored exactly
+/// as sent. If archived tasks were dropped, the client's copy is out of date
+/// and it has to load the board again.
 async fn put_data(
     board: Board,
+    headers: HeaderMap,
     Json(doc): Json<serde_json::Map<String, Value>>,
-) -> Result<StatusCode, AppError> {
+) -> Result<Response, AppError> {
     let mut doc = Value::Object(doc);
-    board
+    let saved = board
         .with_files(move |files| {
-            archive::drop_archived(&mut doc, &files.read_archive()?);
-            files.write_board(&doc)
+            // Checked under the board lock, so no other save can slip in
+            // between the comparison and the write.
+            if headers.contains_key(header::IF_MATCH)
+                && !version::if_match(&headers, &version::etag(&files.read_board()?))
+            {
+                return Ok(None);
+            }
+            let dropped = archive::drop_archived(&mut doc, &files.read_archive()?);
+            files.write_board(&doc)?;
+            Ok(Some((dropped == 0).then(|| version::etag(&doc))))
         })
         .await?;
-    Ok(StatusCode::OK)
+    Ok(match saved {
+        None => (
+            StatusCode::PRECONDITION_FAILED,
+            "the board has changed; reload it before saving\n",
+        )
+            .into_response(),
+        Some(Some(etag)) => [(header::ETAG, etag)].into_response(),
+        Some(None) => StatusCode::OK.into_response(),
+    })
 }
 
 /// `GET /api/archive`: `{ "tasks": [...] }`, newest archived first.

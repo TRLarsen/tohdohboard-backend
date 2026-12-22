@@ -9,9 +9,10 @@
 //!
 //! * `GET /api/data` returns the board document, after running the archive
 //!   sweep ([`archive::sweep`]). Without a stored board it returns a default
-//!   one ([`store::default_board`]).
+//!   one ([`store::default_board`]). The `ETag` header is its [`version`].
 //! * `PUT /api/data` replaces the board document. Tasks whose id is archived
-//!   are dropped ([`archive::drop_archived`]).
+//!   are dropped ([`archive::drop_archived`]). With `If-Match`, a save based on
+//!   an outdated version is refused with `412`.
 //! * `GET /api/archive` returns `{ "tasks": [...] }`, newest archived first.
 //! * `POST /api/archive` and `POST /api/archive/restore` take
 //!   `{ "taskIds": [...] }` and move those tasks into or out of the archive.
@@ -24,6 +25,7 @@
 //! * [`config`]: the TOML config file.
 //! * [`store`]: atomic, per-board-locked file storage.
 //! * [`archive`]: pure archive and sweep logic.
+//! * [`version`]: board versions, to detect conflicting saves.
 //! * [`routes`]: the HTTP handlers.
 
 #![warn(missing_docs)]
@@ -33,6 +35,7 @@ pub mod archive;
 pub mod config;
 pub mod routes;
 pub mod store;
+pub mod version;
 
 use std::sync::Arc;
 
