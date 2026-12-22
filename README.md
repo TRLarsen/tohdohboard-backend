@@ -30,6 +30,22 @@ If `data.json` or `archive.json` exists but is not valid JSON, the server
 answers `500` instead of serving an empty board, so no client overwrites the
 damaged file. Repair or move it aside to recover. Files are written atomically (temporary file + rename).
 
+## Saving without overwriting other changes
+
+`PUT /api/data` replaces the whole board, so two clients saving at once could
+undo each other's changes. To prevent that, use the board's version:
+
+1. `GET /api/data` returns the version in the `ETag` header.
+2. Send that value as `If-Match` with `PUT /api/data`.
+3. `200` means saved. If the response has an `ETag`, use it for the next save;
+   if not, archived tasks were dropped, so load the board again.
+4. `412 Precondition Failed` means the board changed in the meantime and nothing
+   was saved. Load it again and reapply the change.
+
+Archiving, restoring and the automatic archive sweep change the board too, so
+load it again after archiving or restoring. `If-Match` is optional: without it
+the save always overwrites, as before.
+
 ## Archive
 
 Finished tasks are moved off the board into `archive.json` (next to
